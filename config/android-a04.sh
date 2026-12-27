@@ -3,7 +3,7 @@ export PREFIX=a04
 export RG=android04
 export REGION=westeurope
 
-# Do not use SPOT VMS
+# Whether to use SPOT VMS
 export USE_SPOT=true
 
 # Globally unique names, used in both bicep and in scripts
