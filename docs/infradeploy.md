@@ -77,7 +77,9 @@ Before you can initially use any of the tooling to deploy any components, you ne
 
 ### Note on spot VMs
 
-Spot VMs are significantly cheaper than standard VMs, and the configuration files include a `USE_SPOT` flag to enable them per deployment. However, spot VMs are not currently enabled for the live deployments because the free Azure credits used by this project do not permit spot allocation. Set `USE_SPOT=false` in your config unless you know your subscription supports spot VMs.
+Spot VMs are significantly cheaper than standard VMs, and the configuration files include a `USE_SPOT` flag to enable them per deployment. Some subscriptions (for example, some free-credit offers) do not permit spot allocation, so set `USE_SPOT=false` unless you know your subscription supports spot VMs.
+
+Note that spot VMs can be evicted at any time when Azure needs the capacity back, and an evicted ingestion VM is deleted without cleaning up or uploading its logs. The longer a run takes, the more likely it is to be evicted.
 
 ## Diagnostics infrastructure
 

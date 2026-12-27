@@ -5,7 +5,7 @@ export REGION=northeurope
 export VERSION=v1.1
 export AREA=planet
 
-# Do not use SPOT VMS
+# Whether to use spot VMs
 export USE_SPOT=true
 
 # Globally unique string, used in both bicep and in scripts
