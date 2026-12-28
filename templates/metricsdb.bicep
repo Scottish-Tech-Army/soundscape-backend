@@ -6,7 +6,7 @@
 // (which lives in the shared RG) into it. The Android reader is deployed
 // separately, alongside the Android function apps; it writes to the same DB.
 //
-// This template only stands up resources. The table, the read-only Superset role,
+// This template only stands up resources. The tables, the read-only Superset role,
 // and the Entra writer roles for the reader UAMIs are created by the schema/access
 // step (which runs SQL against the server) once the server exists.
 
@@ -29,6 +29,15 @@ param pgAdminPassword string = newGuid()
 @description('Nightly run schedule (NCRONTAB). Default 03:00 daily.')
 param triggerSchedule string = '0 3 * * *'
 
+@description('Schedule for the daily check that a recent database copy exists (NCRONTAB). Default 04:00 daily, after the nightly run.')
+param backupSchedule string = '0 4 * * *'
+
+@description('RG for the diags resources, which hold the alert action group')
+param diagsRG string
+
+@description('GA4 property that the Android and iOS apps report to')
+param ga4PropertyId string
+
 // Deterministic names seeded from the RG *and* region. Region-seeding means a
 // later redeploy into a different region yields fresh names, so we never hit the
 // Key Vault (90-day) / Log Analytics (14-day) soft-delete name lock when relocating.
@@ -45,6 +54,9 @@ var diagLawName         = 'metrics-law-${suffix}'
 var planName            = 'metrics-plan'                  // no suffix: App Service plans free their name on delete
 var functionAppName     = 'usagemetrics-${suffix}'       // short name 'usagemetrics' → src/usagemetrics (matches functionapp.sh discovery)
 var packageContainer    = 'metricsapp'
+var backupStorageName   = 'metbackup${suffix}'           // <= 24 chars, lowercase alnum
+var backupContainer     = 'dbcopies'
+var ga4KeyVaultName     = 'metga4kv${suffix}'            // <= 24 chars
 
 // Existing shared Log Analytics workspace (Front Door logs), in the shared RG —
 // the data source the reader queries. Read-only, cross-RG.
@@ -131,8 +143,53 @@ resource operatorKvSecretsOfficer 'Microsoft.Authorization/roleAssignments@2022-
   }
 }
 
+// A separate Key Vault for the GA4 service account key, which is entered by hand (see
+// docs/googleanalytics.md). It is separate so that the reader can be given access to the
+// whole vault: the one above holds the database admin password, which it must not see.
+resource ga4KeyVault 'Microsoft.KeyVault/vaults@2021-06-01-preview' = {
+  name: ga4KeyVaultName
+  location: location
+  properties: {
+    sku: {
+      family: 'A'
+      name: 'standard'
+    }
+    tenantId: subscription().tenantId
+    accessPolicies: []
+    enableRbacAuthorization: true
+  }
+}
+
+// The reader reads the key.
+resource ga4KeyReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(ga4KeyVault.id, uami.id, 'kv-secrets-user')
+  scope: ga4KeyVault
+  properties: {
+    principalId: uami.properties.principalId
+    roleDefinitionId: subscriptionResourceId(
+      'Microsoft.Authorization/roleDefinitions',
+      '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
+    )
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// The deploying operator enters the key, through the portal.
+resource operatorGa4KvSecretsOfficer 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(ga4KeyVault.id, pgAadAdminObjectId, 'kv-secrets-officer')
+  scope: ga4KeyVault
+  properties: {
+    principalId: pgAadAdminObjectId
+    roleDefinitionId: subscriptionResourceId(
+      'Microsoft.Authorization/roleDefinitions',
+      'b86a8fe4-44ce-4948-aee5-eccb2c155cd7' // Key Vault Secrets Officer
+    )
+    principalType: 'User'
+  }
+}
+
 // PostgreSQL Flexible Server — Burstable B1ms, the smallest managed SKU, with the
-// minimum 32 GiB storage and 7-day backups (cost ~£12-13/mo). Azure SQL was the
+// minimum 32 GiB storage and 35-day backups (cost ~£12-13/mo). Azure SQL was the
 // original choice but this subscription refuses new Microsoft.Sql server creation;
 // Postgres is the agreed pivot. Mixed auth: Entra (for the reader UAMIs and the
 // operator admin) + password (for the read-only Superset login). The native
@@ -161,7 +218,7 @@ resource pgServer 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
       autoGrow: 'Disabled'             // no surprise cost growth
     }
     backup: {
-      backupRetentionDays: 7           // minimum; within retention backups are free
+      backupRetentionDays: 35          // maximum; free up to the size of the provisioned storage
       geoRedundantBackup: 'Disabled'
     }
     highAvailability: {
@@ -171,6 +228,19 @@ resource pgServer 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
       publicNetworkAccess: 'Enabled'
     }
     createMode: 'Default'
+  }
+}
+
+// Stop the server being deleted: most of its data cannot be collected again, and a
+// deleted server's backups are kept only briefly. The server's child resources inherit
+// the lock, so firewall rules cannot be deleted either, only changed (see
+// scripts/metricsschema.sh). It also blocks deletion of the resource group.
+resource pgServerLock 'Microsoft.Authorization/locks@2020-05-01' = {
+  name: 'metrics-pg-no-delete'
+  scope: pgServer
+  properties: {
+    level: 'CanNotDelete'
+    notes: 'Holds usage history that cannot be collected again. See docs/operations.md, "Backups and deletion lock".'
   }
 }
 
@@ -245,6 +315,118 @@ resource blobDataContributor 'Microsoft.Authorization/roleAssignments@2022-04-01
   }
 }
 
+// Weekly copies of the database, taken by the function app (src/usagemetrics/dbbackup.py).
+// These survive loss of the server and outlast its automatic backups. They have their own
+// account so that it can be locked, with access by Entra identity only.
+resource backupStorage 'Microsoft.Storage/storageAccounts@2022-09-01' = {
+  name: backupStorageName
+  location: location
+  sku: { name: 'Standard_LRS' }
+  kind: 'StorageV2'
+  properties: {
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource backupBlobService 'Microsoft.Storage/storageAccounts/blobServices@2022-09-01' = {
+  name: 'default'
+  parent: backupStorage
+  properties: {
+    deleteRetentionPolicy: { enabled: true, days: 30 }            // undelete window for files
+    containerDeleteRetentionPolicy: { enabled: true, days: 30 }   // and for the container
+  }
+}
+
+resource backupContainerResource 'Microsoft.Storage/storageAccounts/blobServices/containers@2022-09-01' = {
+  name: backupContainer
+  parent: backupBlobService
+}
+
+resource backupLifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2022-09-01' = {
+  name: 'default'
+  parent: backupStorage
+  properties: {
+    policy: {
+      rules: [
+        {
+          name: 'delete-old-copies'
+          enabled: true
+          type: 'Lifecycle'
+          definition: {
+            filters: { blobTypes: [ 'blockBlob' ] }
+            actions: { baseBlob: { delete: { daysAfterCreationGreaterThan: 365 } } }
+          }
+        }
+      ]
+    }
+  }
+}
+
+resource backupStorageLock 'Microsoft.Authorization/locks@2020-05-01' = {
+  name: 'metrics-backup-no-delete'
+  scope: backupStorage
+  properties: {
+    level: 'CanNotDelete'
+    notes: 'Holds copies of the metrics database. See docs/operations.md, "Backups and deletion lock".'
+  }
+}
+
+// The function app writes copies.
+resource backupWriter 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(backupContainerResource.id, 'blob-contributor', uami.id)
+  scope: backupContainerResource
+  properties: {
+    principalId: uami.properties.principalId
+    roleDefinitionId: subscriptionResourceId(
+      'Microsoft.Authorization/roleDefinitions',
+      'ba92f5b4-2d11-453d-a403-e96b0029c9fe' // Storage Blob Data Contributor
+    )
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// The deploying operator reads them, for scripts/metricsrestore.sh. Being Owner is not
+// enough to read blobs by Entra identity.
+resource backupReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(backupContainerResource.id, 'blob-reader', pgAadAdminObjectId)
+  scope: backupContainerResource
+  properties: {
+    principalId: pgAadAdminObjectId
+    roleDefinitionId: subscriptionResourceId(
+      'Microsoft.Authorization/roleDefinitions',
+      '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' // Storage Blob Data Reader
+    )
+    principalType: 'User'
+  }
+}
+
+// Fires when the daily copy check has not logged success for 48 hours. Looking for a
+// missing success, not an error, also catches a check that never ran. summarize returns
+// one row even when nothing matches, which is what makes the count of zero visible.
+// Expect it to fire once on a first deployment, before the first daily check has run.
+module dbCopyAlert './alert.bicep' = {
+  name: 'db-copy-alert'
+  params: {
+    alertRuleName: 'db-copy-alert'
+    diagsRG: diagsRG
+    logAnalyticsId: diagLaw.id
+    displayName: 'Metrics database copy is overdue'
+    alertDescription: 'The daily check for a recent copy of the metrics database has not succeeded for 48 hours'
+    windowSize: 'P2D'
+    severity: 2
+    alertQuery: '''
+      AppTraces
+      | where OperationName == "dbbackup_timer"
+      | where Message startswith "DBBACKUP OK"
+      | summarize Successes = count()
+      | where Successes == 0
+    '''
+  }
+}
+
 // App Insights for the function, logging to this RG's own workspace.
 resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
   name: appInsightsName
@@ -274,6 +456,7 @@ resource plan 'Microsoft.Web/serverfarms@2021-02-01' = {
 resource functionApp 'Microsoft.Web/sites@2024-11-01' = {
   name: functionAppName
   location: location
+  dependsOn: [ ga4KeyReader ]           // or its Key Vault reference could not be read
   kind: 'functionapp,linux,flex'
   identity: {
     type: 'UserAssigned'
@@ -283,10 +466,11 @@ resource functionApp 'Microsoft.Web/sites@2024-11-01' = {
   }
   properties: {
     serverFarmId: plan.id
+    keyVaultReferenceIdentity: uami.id  // Which UAMI to use when resolving KV references in app settings
     functionAppConfig: {
       runtime: {
         name: 'python'
-        version: '3.12'
+        version: '3.14'
       }
       scaleAndConcurrency: {
         instanceMemoryMB: 2048
@@ -337,6 +521,14 @@ resource functionApp 'Microsoft.Web/sites@2024-11-01' = {
         { name: 'NIGHTLY_WINDOW_DAYS',                    value: '2' }
         { name: 'BACKFILL_WINDOW_DAYS',                   value: '30' }
         { name: 'TRIGGER_SCHEDULE',                       value: triggerSchedule }
+        // Database copies: these settings also switch the copy functions on
+        { name: 'BACKUP_ACCOUNT_URL',                     value: backupStorage.properties.primaryEndpoints.blob }
+        { name: 'BACKUP_CONTAINER',                       value: backupContainer }
+        { name: 'BACKUP_SCHEDULE',                        value: backupSchedule }
+        { name: 'BACKUP_INTERVAL_DAYS',                   value: '7' }
+        // App usage from GA4. The key reference does not resolve until the key is entered.
+        { name: 'GA4_PROPERTY_ID',                        value: ga4PropertyId }
+        { name: 'GA4_SERVICE_ACCOUNT_KEY',                value: '@Microsoft.KeyVault(VaultName=${ga4KeyVaultName};SecretName=ga4-service-account-key)' }
       ]
     }
   }
@@ -348,4 +540,6 @@ output pgDatabaseName string    = pgDatabaseName
 output keyVaultName string      = keyVaultName
 output functionAppName string   = functionAppName
 output metricsUamiName string   = uamiName
+output backupStorageName string = backupStorageName
+output backupContainerName string = backupContainer
 output metricsUamiClientId string = uami.properties.clientId

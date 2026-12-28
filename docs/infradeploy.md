@@ -34,13 +34,13 @@ Before you can initially use any of the tooling to deploy any components, you ne
 
     - [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli) — required for all components.
 
-    - [Docker](https://docs.docker.com/engine/install/) (any recent version) — required for components that build container images: iOS (`iosbuild.sh`) and photon (`photonbuild.sh`).
+    - [Docker](https://docs.docker.com/engine/install/) (any recent version) — required for components that build container images: iOS (`iosbuild.sh`) and photon (`photonbuild.sh`), and for [restoring copies](operations.md#restoring-a-copy) of the metrics database.
 
-    - [Azure functions core tools](https://learn.microsoft.com/en-us/azure/azure-functions/functions-run-local?tabs=linux) (v4) — required for components that publish function apps via `functionapp.sh`: iOS, Android, and photon.
+    - [Azure functions core tools](https://learn.microsoft.com/en-us/azure/azure-functions/functions-run-local?tabs=linux) (v4) — required for components that publish function apps via `functionapp.sh`: iOS, Android, photon, and usage metrics. Versions older than 4.13.0 wrongly warn that remote build does not support Python 3.14.
 
-    - Python 3.12 — only required if you want to run function app code locally. Not needed for normal deployment, since `func azure functionapp publish` builds in the cloud.
+    - Python 3.14 — required for [checking the Google Analytics key](googleanalytics.md#check-the-key-is-valid), and for running function app code locally. Not needed to publish function apps, since `func azure functionapp publish` builds in the cloud.
 
-    - The `psql` PostgreSQL client — required for the usage-metrics schema step (`metricsschema.sh`), which applies SQL to the metrics database.
+    - The `psql` PostgreSQL client — required for the usage-metrics schema step (`metricsschema.sh`), which applies SQL to the metrics database, and for restoring copies of it (`metricsrestore.sh`).
 
     - Various other CLI tools such as `jq` and `curl`, required by various scripts.
 
@@ -93,7 +93,7 @@ To deploy this infrastructure, follow the steps below.
 
 - Set up a config file (see [Config file convention](#config-file-convention)).
 
-    - The file should be in the [config](config) directory, and be named `diags-cfg.sh`
+    - The file should be in the [config](../config) directory, and be named `diags-cfg.sh`
 
     - Contents should be as below; see comments.
 
@@ -141,7 +141,7 @@ Shared infrastructure contains the Azure Front Door, Azure Container Registry, D
 
 - Set up a config file (see [Config file convention](#config-file-convention)).
 
-    - The file should be in the [config](config) directory, and be named `shared-cfg.sh`
+    - The file should be in the [config](../config) directory, and be named `shared-cfg.sh`
 
     - Contents should be as below; see comments.
 
@@ -190,9 +190,9 @@ Shared infrastructure contains the Azure Front Door, Azure Container Registry, D
 
 ## Usage-metrics resource group deployment
 
-The usage-metrics store is shared infrastructure — one per subscription, in its own `soundscape-metrics` resource group — holding long-term usage metrics for Superset. See [architecture.md](architecture.md#usage-metrics-architecture) for what it is and why. **Deploy it after the shared resource group and before any Android instance**, because the Android deploy reads this deployment's outputs and grants its reader access to the database.
+The [usage-metrics store](architecture.md#usage-metrics-architecture) is shared infrastructure that holds long-term usage metrics for Superset, in its own `soundscape-metrics` resource group. It uses the diagnostics alert group and the shared Log Analytics workspace, and the Android deployment reads its outputs.
 
-This step needs the `psql` client installed locally (see [Common prerequisites](#common-prerequisites)). The relevant configuration already lives in `shared-cfg.sh`:
+This step needs the `psql` client installed locally (see [Common prerequisites](#common-prerequisites)). The relevant configuration already lives in [`shared-cfg.sh`](../config/shared-cfg.sh):
 
 ~~~bash
 # The metrics stack lives in its own RG.
@@ -201,6 +201,9 @@ export METRICS_REGION=uksouth
 
 # Superset source IP for the database firewall rule. Leave blank until it is known.
 export METRICS_SUPERSET_IP=
+
+# Google Analytics 4 property that the Android and iOS apps report to.
+export GA4_PROPERTY_ID=460531655
 ~~~
 
 - Source the shared config.
@@ -209,13 +212,13 @@ export METRICS_SUPERSET_IP=
     . config/shared-cfg.sh
     ~~~
 
-- Deploy the database, Key Vault, and the shared reader function app.
+- Deploy the database, the shared reader function app, two Key Vaults (for database passwords and the Google Analytics key), a storage account for [database copies](operations.md#backups-and-deletion-lock), and an alert that warns if copies stop.
 
     ~~~bash
     bash scripts/metricsdeploy.sh
     ~~~
 
-- Apply the database schema and access control — the `usage_metrics` table, the reader's Entra-mapped writer role, and the read-only `superset_ro` role (whose password is generated once into Key Vault).
+- Apply the database schema and access control — the `usage_metrics` and `app_usage` tables, the reader's Entra-mapped writer role, and the read-only `superset_ro` role (whose password is generated once into Key Vault).
 
     ~~~bash
     bash scripts/metricsschema.sh
@@ -229,9 +232,15 @@ export METRICS_SUPERSET_IP=
 
 - Populate history by triggering the reader's backfill once: in the portal, open the `usagemetrics-*` function app in `soundscape-metrics`, select the `usagemetrics_backfill` function, and use `Code & Test → Test/Run` (optionally with a `days` query parameter). The nightly timer keeps it current thereafter.
 
+- Set up access to app usage data, following [googleanalytics.md](googleanalytics.md). It cannot be collected until this is done.
+
+- Load past app usage data: in the portal, run the same app's `appusage_backfill` function, using `Code & Test → Test/Run` with the `POST` method. This loads everything that Google Analytics holds; to load less, add a `start` query parameter, such as `2026-11-01`. The response gives the number of rows stored. Running it again is safe (but not normally required - the automatic nightly run keeps the data current).
+
+- Check that database copies work by [taking one](operations.md#taking-a-copy-now). After that, a copy is taken automatically each week.
+
 ### Notes
 
-- **`metricsschema.sh` must be run by the same operator who ran `metricsdeploy.sh`.** That deploy binds both the database's Entra admin and the Key Vault secret-write permission to that operator's identity, so a different user would have neither and the step would fail. If operators must change, re-run the idempotent `metricsdeploy.sh` as the new operator first (it re-grants both). `metricsschema.sh` opens a temporary firewall rule for your workstation for the duration of the run and removes it on exit.
+- **`metricsschema.sh` must be run by the same operator who ran `metricsdeploy.sh`.** That deploy binds both the database's Entra admin and the Key Vault secret-write permission to that operator's identity, so a different user would have neither and the step would fail. If operators must change, re-run the idempotent `metricsdeploy.sh` as the new operator first (it re-grants both). `metricsschema.sh` opens a firewall rule for your workstation for the duration of the run and closes it on exit. See [Working with the locks](operations.md#working-with-the-locks) for why the closed rule stays on the server.
 
 - Both scripts are idempotent and safe to re-run. Once Superset's egress IP is known, set `METRICS_SUPERSET_IP` in `shared-cfg.sh` and re-run `metricsschema.sh` to add its firewall rule — that rule lives in `metricsschema.sh`, not the deployment template, so re-running `metricsdeploy.sh` will not add it.
 

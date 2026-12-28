@@ -7,7 +7,7 @@ It is organised as follows.
 - [Dashboards](#dashboards) — the per-component portal dashboards built by each deployment, and what they show.
 - [Alerts](#alerts) — the alerts that fire when something is wrong, the first action to take for each, and how to test the certificate alerts.
 - [Detailed log monitoring](#detailed-log-monitoring) — the saved log queries used to investigate issues, grouped by component.
-- [Usage metrics database](#usage-metrics-database) — connecting to the long-term metrics store, the shape of the data, and the meaning of each metric.
+- [Usage metrics database](#usage-metrics-database) — connecting to the long-term metrics store, the shape of the data, the meaning of each metric, and backing up and restoring it.
 - [Common issues](#common-issues) — failure modes not tied to a specific alert.
 
 ## Dashboards
@@ -116,6 +116,14 @@ These are triggered by VM related incidents, for either iOS or Android.
 - Severity 2: errors are reported in Azure Front Door for photon requests.
 
     - First action: run `Photon Front Door Errors` (in the shared workspace, see below) and `Photon Container logs` for the same window.
+
+### Usage metrics alerts
+
+- Severity 2: the daily check for a recent copy of the metrics database has not succeeded for 48 hours. It repeats daily until the check succeeds.
+
+    - First action: in the portal, open the `usagemetrics-*` function app in `soundscape-metrics` and look at the recent invocations of `dbbackup_timer`. If there are failures, the error is in the invocation's log. If there are no invocations, check that the app is running and that its code has been published. After you fix the problem, the next daily check takes any overdue copy, or you can [take one now](#taking-a-copy-now). The database itself is not affected.
+
+    - This alert may fire once when the metrics resource group is first deployed, before the first daily check has run.
 
 ### Certificate expiry alerts
 
@@ -313,13 +321,13 @@ Photon log queries are as follows.
 
 ## Usage metrics database
 
-The long-term usage metrics live in a PostgreSQL Flexible Server in the `soundscape-metrics` resource group (see [architecture.md](architecture.md#usage-metrics-architecture)). The reader function apps populate it automatically — a nightly timer plus an on-demand backfill run on initial deploy. This section covers connecting to it (including from Superset), the shape of the data and the meaning of each metric, and recovering admin access, none of which are expected in normal operation but are useful for debugging. All the commands assume `. config/shared-cfg.sh` has been sourced (for `METRICS_RG`).
+The long-term usage metrics live in a PostgreSQL Flexible Server in the `soundscape-metrics` resource group (see [architecture.md](architecture.md#usage-metrics-architecture)). The reader function apps populate it automatically — nightly timers, plus on-demand backfills run on initial deploy. This section covers connecting to it (including from Superset), the shape of the data and the meaning of each metric, backing up and restoring the data, and recovering admin access. None of it is needed in normal operation. All the commands assume `. config/shared-cfg.sh` has been sourced (for `METRICS_RG`).
 
 ### Connecting to the database
 
 There are two ways in, depending on who you are. Either way the client's source IP must be allowed by a firewall rule (the server's default rule admits only Azure-internal callers).
 
-- **Superset / read-only analytics** use the `superset_ro` login, which can only `SELECT` on `usage_metrics`. Its password is generated once into the metrics Key Vault. The host and database name are deployment outputs:
+- **Superset / read-only analytics** use the `superset_ro` login, which can only read the `usage_metrics` and `app_usage` tables. Its password is generated once into the metrics Key Vault. The host and database name are deployment outputs:
 
     ~~~bash
     KV=$(az deployment group show -g ${METRICS_RG} -n metricsdb --query properties.outputs.keyVaultName.value -o tsv)
@@ -341,12 +349,14 @@ There are two ways in, depending on who you are. Either way the client's source 
         --server-name ${PG_SERVER} --name operator-adhoc --start-ip-address ${MY_IP} --end-ip-address ${MY_IP}
     export PGPASSWORD=$(az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv)
     psql "host=${PG_FQDN} port=5432 dbname=${PG_DB} user=$(az ad signed-in-user show --query userPrincipalName -o tsv) sslmode=require"
-    # ... and when done, remove the rule:
-    az postgres flexible-server firewall-rule delete --resource-group ${METRICS_RG} \
-        --server-name ${PG_SERVER} --name operator-adhoc --yes
+    # ... and when done, close the rule:
+    az postgres flexible-server firewall-rule create --resource-group ${METRICS_RG} \
+        --server-name ${PG_SERVER} --name operator-adhoc --start-ip-address 192.0.2.1 --end-ip-address 192.0.2.1
     ~~~
 
     The `oss-rdbms` token lasts about an hour.
+
+    The rule is closed rather than deleted because of the [deletion lock](#working-with-the-locks).
 
 ### Connecting Superset
 
@@ -408,6 +418,8 @@ The whole point of the store is to be a database [Superset](https://superset.apa
 
     - That then lets you pick a name for the dataset. `Soundscape Backend Usage Data` is good here.
 
+    - Do the same again for the `app_usage` table, as a separate dataset.
+
 - Create a dashboard in superset, with charts. This is more or less left as an exercise for the reader; initially I created three charts, iOS request, iOS sessions, and all requests. Each of these was a line graph, with:
 
     - `metric_ts` on the x axis
@@ -420,7 +432,23 @@ The whole point of the store is to be a database [Superset](https://superset.apa
 
     I also added a time grain filter so the graph could show daily or weekly data points.
 
+- App usage charts are different, because [app usage counts must not be added up](#app-usage). Use a line graph, with:
+
+    - `period_start` on the x axis, with a time grain no longer than the metric's own period
+
+    - `MAX(value)` on the y axis (each point is a single row, so this adds nothing up)
+
+    - A filter to pick out a single `metric_name`
+
+    - For a chart of totals: a filter that sets `dimension` to `total`, and `platform` under Superset's `Dimensions`
+
+    - For a chart of countries: filters that set `dimension` to `country` and `platform` to one platform, and `dimension_value` under Superset's `Dimensions`
+
 ### The data
+
+There are two tables: `usage_metrics` for the back end, and `app_usage` for the apps. Superset shows the names of the metrics but not their meaning, so this section is the reference for what each one measures.
+
+#### Back-end usage
 
 `usage_metrics` is a narrow table: one row per `(metric_ts, metric_name, source_rg, country)`, all hourly (UTC). `source_rg` lets you sum or split a metric across instance cutovers; `country` is the Front Door client country (NULL for the Cloudflare metrics, which have no country dimension). For example, a per-day summary:
 
@@ -432,7 +460,7 @@ The whole point of the store is to be a database [Superset](https://superset.apa
 
 Each reader re-reads a trailing window nightly and upserts, so recent hours self-correct and rows are never deleted. History dates back to 30 days before first running (June 2026) for Front Door metrics (`ios_*`, `photon_*`) and 90 days for Cloudflare metrics (`pmtiles_*`, `offline_maps_*`).
 
-The metrics (`metric_name` values) are below. All are hourly counts. Superset shows the names but not their meaning, so this is the reference for what each one measures.
+The metrics (`metric_name` values) are below. All are hourly counts.
 
 | `metric_name` | Meaning |
 |---|---|
@@ -449,6 +477,134 @@ The metrics (`metric_name` values) are below. All are hourly counts. Superset sh
 | `pmtiles_requests` | Total requests to the Cloudflare pmtiles worker (Android map tiles); the long-term store of its `worker requests` count — see [Cloudflare metrics](#cloudflare-metrics). |
 | `offline_maps_downloads_success` | Successful offline-map downloads (the Cloudflare extracts worker's `worker requests success` count) — see [Cloudflare metrics](#cloudflare-metrics). |
 
+#### App usage
+
+`app_usage` holds the number of people using the Android and iOS apps, from Google Analytics. It is a narrow table, with one row per combination of these columns:
+
+| Column | Meaning |
+|---|---|
+| `period_start` | First day of the day, week or month. Weeks run from Monday to Sunday. |
+| `metric_name` | One of the metrics below. |
+| `platform` | `Android` or `iOS`. |
+| `dimension` | `total`, or `country` for a breakdown by country. |
+| `dimension_value` | `TOTAL`, or the name of the country. `Unknown` means that Google could not tell. |
+
+| `metric_name` | Meaning |
+|---|---|
+| `active_users_daily` | People who used the app that day: what Google calls *active users*. |
+| `active_users_weekly` | People who used the app at least once that week. |
+| `active_users_monthly` | People who used the app at least once that calendar month. |
+
+**Never add these numbers up**, whether over time or across countries. Someone who uses the app every day is counted once in each day, but only once in the month. For a monthly count, use `active_users_monthly`; for a count of all countries, use `dimension = 'total'`.
+
+So every chart must filter on one `metric_name` and one `dimension`, and show each `platform` separately. For example, monthly users by country for Android:
+
+~~~sql
+SELECT period_start, dimension_value AS country, value
+FROM app_usage
+WHERE metric_name = 'active_users_monthly' AND dimension = 'country' AND platform = 'Android'
+ORDER BY period_start, value DESC;
+~~~
+
+Some limits to know about:
+
+- The current day, week and month are incomplete, so the last point on a chart is always low. Google also goes on revising recent data for a few days. The nightly run re-reads this month and last month to pick that up.
+- Google's counts are estimates. It recognises a copy of the app rather than a person, so someone with two phones counts twice.
+- Google may leave out very small counts to protect privacy, or merge rare countries into `(other)`. The function app logs a warning when that happens.
+- Days begin and end in the time zone set in Google Analytics, not UTC.
+
+### Backups and deletion lock
+
+Most of the history in this database cannot be collected again, so it is protected in three ways, all set up by `metricsdeploy.sh`.
+
+| Protection | Use it for |
+|---|---|
+| **Automatic backups**: Azure can restore the server to any point in the last 35 days. | Recent damage, or anything that needs an exact time. |
+| **Weekly copies**: the `usagemetrics-*` function app copies every table to a separate storage account, where copies are kept for a year. | Damage noticed late, or loss of the server. |
+| **Deletion locks**: `metrics-pg-no-delete` on the server and `metrics-backup-no-delete` on the storage account. | Preventing accidental deletion. |
+
+The copies are in the same Azure subscription as the server, so they would not survive losing the subscription.
+
+#### Restoring an automatic backup
+
+A restore always creates a new server and leaves the live one alone:
+
+~~~bash
+PG_SERVER=$(az deployment group show -g ${METRICS_RG} -n metricsdb --query properties.outputs.pgServerName.value -o tsv)
+az postgres flexible-server restore --resource-group ${METRICS_RG} --name <new-server-name> \
+    --source-server ${PG_SERVER} --restore-time <UTC time, e.g. 2026-12-01T09:00:00Z>
+~~~
+
+Firewall rules are not carried over, so add one for your workstation before connecting to the new server. Copy what you need back to the live server, then delete the new one.
+
+#### Taking a copy now
+
+Do this before any risky change to the database. In the portal, open the `usagemetrics-*` function app in `soundscape-metrics`, select the `dbbackup_now` function, and use `Code & Test → Test/Run` with the `POST` method. The response names the new copy and gives the number of rows in each table.
+
+The next scheduled copy is then due a week later. The `BACKUP_INTERVAL_DAYS` setting of the function app controls this interval.
+
+#### Restoring a copy
+
+This loads a copy into a temporary PostgreSQL server on your own machine, which needs Docker and `psql`. You must be the operator who last ran `metricsdeploy.sh`, which grants that person read access to the copies.
+
+- Start the temporary server. This prints the command to connect to it.
+
+    ~~~bash
+    bash scripts/metricsrestore.sh start
+    ~~~
+
+- List the copies.
+
+    ~~~bash
+    bash scripts/metricsrestore.sh list
+    ~~~
+
+- Load one of them. The script checks the row counts, and ends with `SUCCESS`.
+
+    ~~~bash
+    bash scripts/metricsrestore.sh copy <name from the list>
+    ~~~
+
+- Connect with the `psql` command that the script printed, and extract anything you need. To load a different copy, stop the temporary server and start it again first.
+
+- When you have finished, remove the temporary server and its data.
+
+    ~~~bash
+    bash scripts/metricsrestore.sh stop
+    ~~~
+
+#### Replacing a lost server
+
+If the live server has been lost, load the copy before the next nightly run, which would add rows and so stop the copy loading:
+
+- Recreate the server with `metricsdeploy.sh` and `metricsschema.sh`.
+
+- Load the newest copy straight into it. This needs no temporary server, and refuses to touch tables that already hold data.
+
+    ~~~bash
+    bash scripts/metricsrestore.sh list
+    bash scripts/metricsrestore.sh copy <name from the list> --live
+    ~~~
+
+- Give the live Android instance's reader access again, by repeating the `metricsschema.sh --add-writer` step in [androiddeploy.md](androiddeploy.md#deploying-in-azure).
+
+- Collect what was missed since the copy. Run the shared reader's [backfills](infradeploy.md#usage-metrics-resource-group-deployment), and `usagemetrics_backfill` in the `usagemetrics-*` function app of the live Android resource group. If the copy is more than 30 days old, add a `days` query parameter to `usagemetrics_backfill`.
+
+#### Adding a table
+
+Define a new table in `scripts/metricsschema.sql`, and add it to the `GRANT` lines for the shared reader and for `superset_ro` in `scripts/metricsschema.sh`. Then run `bash scripts/metricsschema.sh` to apply the change. The weekly copy includes every table automatically, but fails if the shared reader cannot read one.
+
+#### Working with the locks
+
+The lock on the server also stops its firewall rules being deleted, though they can still be changed. To close a rule, set its start and end addresses to `192.0.2.1`, a reserved address that cannot be routed to. The scripts that connect to the database do this to their own rule, `operator-schema-apply`, so it stays on the server between runs. Both locks also stop anyone deleting the `soundscape-metrics` resource group.
+
+To delete something that a lock protects, remove the lock first. Unless you are retiring the server, re-run `metricsdeploy.sh` afterwards to restore the lock.
+
+~~~bash
+az lock list --resource-group ${METRICS_RG} --query "[].{name:name, id:id}" -o table
+az lock delete --ids <id from the list>
+~~~
+
 ### Recovering admin access
 
 The database has no SQL admin by default — access is via Microsoft Entra. If whoever set it up is unavailable, any subscription **Owner** can take over without prior database access:
@@ -456,19 +612,23 @@ The database has no SQL admin by default — access is via Microsoft Entra. If w
 - Make yourself the server's Entra admin — a pure control-plane operation, via the portal (the server's *Authentication* blade) or:
 
     ~~~bash
-    az postgres flexible-server ad-admin create --resource-group ${METRICS_RG} --server-name ${PG_SERVER} \
+    az postgres flexible-server microsoft-entra-admin create --resource-group ${METRICS_RG} --server-name ${PG_SERVER} \
         --display-name "$(az ad signed-in-user show --query userPrincipalName -o tsv)" \
         --object-id "$(az ad signed-in-user show --query id -o tsv)"
     ~~~
 
     then connect as the operator above (Entra token as password).
 
-- Alternatively, the native break-glass admin password is in the metrics Key Vault as `pg-admin-password` (username `metricsadmin`), for password auth if Entra is unavailable.
+- Alternatively, the native break-glass admin password is in the metrics Key Vault (`metkv*`) as `pg-admin-password` (username `metricsadmin`), for password auth if Entra is unavailable.
 
 ## Common issues
 
 Most failure modes are alert-driven — their first-actions are in the [Alerts](#alerts) section above, and the per-component log queries below cover the rest. This section captures the remaining issues that are *not* tied to a specific alert.
 
 - **`PrincipalNotFound` during `iosbase.sh`.** Intermittent. The base deploy script assigns a managed identity a role before Entra has propagated the identity's existence. The script will then fail with `PrincipalNotFound`. Mitigation: simply re-run `iosbase.sh`. The script is safe to re-run.
+
+- **Function apps after a Python version change.** If a template deployment changes the Python version of an existing function app, publish its code again straight away with `bash scripts/functionapp.sh <resource group>`. The published packages were built for the old version, and may not load on the new one.
+
+- **App usage data has stopped updating.** There is no alert for this. In the portal, open the `usagemetrics-*` function app in `soundscape-metrics` and look at the recent invocations of `appusage_timer`. An `HTTP 401` or `403`, an `invalid_grant` error, or an error about the key, means that access to Google Analytics has been lost: see [googleanalytics.md](googleanalytics.md) for checking and replacing the key. Once fixed, the next nightly run fills any gap in this month and last month; to fill an older gap, [load past data](infradeploy.md#usage-metrics-resource-group-deployment).
 
 - **Front Door 5xx spike with no corresponding origin spike.** Front Door reports errors that the origin never sees (TLS handshake failures, Front Door internal errors). Run `iOS Front Door Errors` (or `Photon Front Door Errors`) and check the error category column — `OriginConnectionAborted` and similar indicate origin-side issues; other categories may indicate Front Door or client-side issues.

@@ -94,7 +94,7 @@ Each deploy script under `scripts/` prints `SUCCESS` as its final line and exits
 
 - Set up a config file. Android instances should be named `aNN` where `NN` is a two digit number that should be monotonically increasing, such as `a01`.
 
-    - The file should be in the [config](config) directory, and be named `android-aNN.sh`
+    - The file should be in the [config](../config) directory, and be named `android-aNN.sh`
 
     - Contents should be as below; see comments.
 

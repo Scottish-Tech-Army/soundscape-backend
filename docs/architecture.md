@@ -10,7 +10,8 @@ The diagram below shows the seven resource groups and the principal dependencies
 >
 > - the container-registry image pulls — the ACR in `soundscape-shared` provides container images to the iOS and Photon resource groups;
 > - the diagnostics relationships — the `soundscape-shared` Log Analytics workspace stores the Front Door logs, while the `soundscape-diags` query packs and alert rules span the deployment, with the action group as the alert-notification endpoint;
-> - the Android usage-metrics reader's read from Application Insights — the overview draws only the shared reader's read from Log Analytics; both reader sources are shown in full in the [Usage metrics](#usage-metrics-architecture) diagram.
+> - the Android usage-metrics reader's read from Application Insights — the overview draws only the shared reader's read from Log Analytics; both reader sources are shown in full in the [Usage metrics](#usage-metrics-architecture) diagram;
+> - the shared reader's read from Google Analytics and its database copies, both also shown in that diagram.
 
 This document is organised as follows.
 
@@ -19,7 +20,7 @@ This document is organised as follows.
 - [Android architecture](#android-architecture) — the Cloudflare-based tile and extracts components and their Azure-side orchestration.
 - [Photon server architecture](#photon-server-architecture) — the search server used by Android clients.
 - [Links site architecture](#links-site-architecture) — the static site backing App Links verification.
-- [Usage metrics architecture](#usage-metrics-architecture) — the long-term metrics database and the two readers that populate it.
+- [Usage metrics architecture](#usage-metrics-architecture) — the long-term metrics database, the two readers that populate it, and how it is protected.
 
 The different resources are split into seven resource groups.
 
@@ -45,7 +46,7 @@ The different resources are split into seven resource groups.
 
 - There is a Photon Server RG, described in detail in the [Photon Server Architecture](#photon-server-architecture) section below. This contains a Photon Server that handles Android search traffic, fronted by the shared Front Door instance.
 
-- There is a metrics RG, `soundscape-metrics`, described in detail in the [Usage Metrics Architecture](#usage-metrics-architecture) section below. This contains a small PostgreSQL database of long-term usage metrics and the "shared reader" function app that populates it from the Front Door logs. It is shared infrastructure so that history survives instance cutovers.
+- There is a metrics RG, `soundscape-metrics`, described in detail in the [Usage Metrics Architecture](#usage-metrics-architecture) section below. This contains a small PostgreSQL database of long-term usage metrics and the "shared reader" function app that populates it from the Front Door logs and Google Analytics. It is shared infrastructure so that history survives instance cutovers.
 
 - Finally, there is a links site RG, `soundscape-links`, described in the [Links Site Architecture](#links-site-architecture) section below. This contains the storage account that serves the Android App Links and iOS App Links verification files.
 
@@ -209,7 +210,7 @@ Four function apps run in the Android resource group.
 
 - The **usage-metrics reader function app** (`USAGEMETRICSAPPNAME`, `usagemetrics-*`) runs nightly and reads this instance's `cfmetrics` Application Insights traces, writing the pmtiles and offline-map counts to the shared usage-metrics PostgreSQL database (see [Usage metrics architecture](#usage-metrics-architecture)). It is deployed from `src/usagemetrics/` — the *same* code as the shared Front Door reader, parametrised by `METRICS_SOURCE`. Unlike the other three, it runs under its **own dedicated** UAMI (`${prefix}-metrics-uami`) rather than the shared one, so the metrics job carries only Log Analytics read + database write.
 
-The trigger, vmcount and cfmetrics apps use the FlexConsumption plan (Python 3.12) and authenticate to Azure resources using the shared User-Assigned Managed Identity (UAMI); the usage-metrics reader uses the same plan but its own dedicated UAMI.
+The trigger, vmcount and cfmetrics apps use the FlexConsumption plan (Python 3.14) and authenticate to Azure resources using the shared User-Assigned Managed Identity (UAMI); the usage-metrics reader uses the same plan but its own dedicated UAMI.
 
 # Photon server architecture
 
@@ -263,15 +264,22 @@ The links site at `https://links.soundscape.scottishtecharmy.org` supports iOS a
 
 ![Usage metrics architecture diagram](metrics.svg)
 
-Long-term usage metrics — iOS and photon request and session counts, pmtiles downloads, and successful offline-map downloads — are collected into a small PostgreSQL database that [Superset](https://superset.apache.org/) can be pointed at for trend visualisation. The raw data already exists in Log Analytics and Application Insights, but with limited retention; this store keeps it indefinitely in a convenient form for external graphing.
+Long-term usage metrics are collected into a small PostgreSQL database that [Superset](https://superset.apache.org/) can be pointed at for trend visualisation. There are two kinds:
 
-The store lives in its own resource group, `soundscape-metrics`. It contains an **Azure Database for PostgreSQL Flexible Server** (Burstable B1ms — the smallest managed size) with a single narrow table, `usage_metrics`, holding one row per (hour, metric name, source resource group, country). It also contains the **shared reader** function app, which queries the shared Front Door Log Analytics workspace for the iOS and photon counts.
+- **Back-end usage**: iOS and photon request and session counts, pmtiles downloads, and successful offline-map downloads. The raw data already exists in Log Analytics and Application Insights, but with limited retention; this store keeps it indefinitely.
+- **App usage**: the number of people using the Android and iOS apps each day, week and month, in total and by country. It comes from Google Analytics 4 (GA4), which the apps report to directly.
 
-The **same code** (`src/usagemetrics/`) is deployed a second time as the **Android reader** function app, in the Android instance RG, which queries that instance's Application Insights for the Cloudflare (`cfmetrics`) pmtiles and offline-map counts. One codebase serves both, parametrised by the `METRICS_SOURCE` app setting (`frontdoor` vs `cloudflare`); each writes only its own metric names. There are therefore two readers but a single database.
+The store lives in its own resource group, `soundscape-metrics`. It contains an **Azure Database for PostgreSQL Flexible Server** (Burstable B1ms — the smallest managed size) with two narrow tables: `usage_metrics` for back-end usage and `app_usage` for app usage. It also contains the **shared reader** function app, which queries the shared Front Door Log Analytics workspace for the iOS and photon counts, and GA4 for app usage.
 
-- **Authentication.** Both readers authenticate everywhere with Microsoft Entra tokens, with no stored passwords: each has a dedicated, least-privilege User-Assigned Managed Identity that reads Log Analytics and writes to Postgres through an Entra-mapped database role. Superset is the only password user — a read-only `superset_ro` role whose password is held in Key Vault, reached through a firewall rule for Superset's source IP.
+The **same code** (`src/usagemetrics/`) is deployed a second time as the **Android reader** function app, in the Android instance RG, which queries that instance's Application Insights for the Cloudflare (`cfmetrics`) pmtiles and offline-map counts. One codebase serves both, parametrised by the `METRICS_SOURCE` app setting (`frontdoor` vs `cloudflare`); each writes only its own metric names. There are therefore two readers but a single database. App usage is collected only by the shared reader, so replacing the Android instance does not affect it.
 
-- **Schedule and backfill.** Each reader runs nightly on a timer: it re-reads a trailing window and upserts on the natural key, so late-arriving data is corrected and rows are never deleted (data that ages out of Log Analytics survives in Postgres). Each also exposes an on-demand HTTP backfill route, used to populate history on first deploy. The two sources have different retention (Front Door ~30 days, Application Insights ~90 days), so the backfill reaches back correspondingly further for the Cloudflare metrics.
+- **Authentication.** Both readers authenticate to Azure with Microsoft Entra tokens, with no stored passwords: each has a dedicated, least-privilege User-Assigned Managed Identity that reads Log Analytics and writes to Postgres through an Entra-mapped database role. Superset is the only password user — a read-only `superset_ro` role whose password is held in Key Vault, reached through a firewall rule for Superset's source IP.
+
+- **Google access.** The shared reader reads GA4 as a Google service account with read-only access. The service account's key has a separate Key Vault, so that the reader can be given access to it without seeing the database passwords. See [googleanalytics.md](googleanalytics.md) for how it is set up.
+
+- **Schedule and backfill.** Each reader runs nightly on a timer: it re-reads a trailing window and upserts on the natural key, so late-arriving data is corrected and rows are never deleted (data that ages out of Log Analytics survives in Postgres). Each also exposes an on-demand HTTP backfill route, used to populate history on first deploy. The backfill covers 30 days by default, which is about as long as the Front Door data is kept. Application Insights keeps data for about 90 days, so adding `days=90` to the Android reader's backfill collects the rest of the Cloudflare metrics. App usage is collected by separate functions on the same pattern, so a failure in one kind of collection does not stop the other.
+
+- **Protection.** Most of this history cannot be collected again. The server therefore has 35 days of automatic backups and a deletion lock, and the shared reader copies every table to a separate, locked storage account each week. An alert fires if copies stop. See [operations.md](operations.md#backups-and-deletion-lock).
 
 See [infradeploy.md](infradeploy.md#usage-metrics-resource-group-deployment) for deploying the shared store, [androiddeploy.md](androiddeploy.md#deploying-in-azure) for the Android reader, and [operations.md](operations.md#usage-metrics-database) for connecting to the database (including from Superset).
 

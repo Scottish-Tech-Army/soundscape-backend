@@ -30,7 +30,7 @@ Deployment of the photon server works as follows. Each deploy script under `scri
 
 - Set up a config file. Photon instances should be named `pNN` where `NN` is a two digit number that should be monotonically increasing, such as `p01`.
 
-    - The file should be in the [config](config) directory, and be named `photon-pNN.sh`
+    - The file should be in the [config](../config) directory, and be named `photon-pNN.sh`
 
     - Contents should be as below; see comments.
 

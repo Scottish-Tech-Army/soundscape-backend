@@ -20,6 +20,8 @@ The repository is structured as follows.
 
     - [Links site deployment](/docs/linksdeploy.md) documents how to deploy the Android App Links site (one-off; not normally re-run after initial deployment).
 
+    - [Google Analytics access](/docs/googleanalytics.md) explains how to give the usage metrics function app access to the Android and iOS apps' Google Analytics data.
+
     - [Operations processes](/docs/operations.md) describes how to operate an existing deployment, including how to use search queries, analyse logs, and monitor load.
 
 - [scripts](scripts) contains scripts that allow you to deploy the solution, using all of the components below.
@@ -27,6 +29,8 @@ The repository is structured as follows.
 - [config](config) contains configuration files that specify parameters for each deployment.
 
 - [templates](templates) contains deployment templates (largely consisting of Azure Bicep).
+
+- [tests](tests/README.md) contains unit tests, and explains how to run them.
 
 - [src](src) contains code for various purposes
 
@@ -60,7 +64,7 @@ The repository is structured as follows.
 
         - [vmcount](src/vmcount) contains code for the Azure function that counts the number of active VMs, used purely because this allows dashboard to graph it.
 
-        - [usagemetrics](src/usagemetrics) contains code for the Azure function that collects long-term usage metrics (iOS/photon request and session counts, pmtiles and offline-map downloads) into the shared metrics PostgreSQL database for Superset. The one codebase is deployed twice — a shared reader of the Front Door logs and a per-instance Android reader of the Cloudflare `cfmetrics` traces — selected by the `METRICS_SOURCE` app setting.
+        - [usagemetrics](src/usagemetrics) contains code for the Azure function that collects long-term usage metrics into a database for Superset, and backs that database up. See [Usage metrics architecture](/docs/architecture.md#usage-metrics-architecture).
 
         - [vmutils](src/vmutils) contains common VM utility code.
 
