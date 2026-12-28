@@ -26,7 +26,7 @@
           <mxGeometry height="40" width="140" x="328" y="500" as="geometry" />
         </mxCell>
         <mxCell id="mt-rg" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FAFAFA;strokeColor=#999999;verticalAlign=top;fontSize=14;fontStyle=1;spacingTop=6;" value="soundscape-metrics RG&lt;br&gt;(singleton — survives instance cutovers)" vertex="1">
-          <mxGeometry height="240" width="380" x="360" y="90" as="geometry" />
+          <mxGeometry height="260" width="380" x="360" y="90" as="geometry" />
         </mxCell>
         <mxCell id="mt-shared-rd" parent="1" style="image;aspect=fixed;html=1;points=[];align=center;fontSize=12;image=img/lib/azure2/compute/Function_Apps.svg;" value="" vertex="1">
           <mxGeometry height="60" width="68" x="400" y="150" as="geometry" />
@@ -37,8 +37,8 @@
         <mxCell id="mt-pg" parent="1" style="image;aspect=fixed;html=1;points=[];align=center;fontSize=12;image=img/lib/azure2/databases/Azure_Database_PostgreSQL_Server.svg;" value="" vertex="1">
           <mxGeometry height="64" width="48" x="610" y="148" as="geometry" />
         </mxCell>
-        <mxCell id="mt-c-pg" parent="1" style="text;strokeColor=none;align=center;fillColor=none;html=1;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=12;" value="PostgreSQL Flexible Server&lt;br&gt;(B1ms) — usage_metrics table" vertex="1">
-          <mxGeometry height="40" width="120" x="510" y="220" as="geometry" />
+        <mxCell id="mt-c-pg" parent="1" style="text;strokeColor=none;align=center;fillColor=none;html=1;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=12;" value="PostgreSQL (B1ms):&lt;br&gt;usage_metrics and&lt;br&gt;app_usage tables" vertex="1">
+          <mxGeometry height="48" width="116" x="510" y="218" as="geometry" />
         </mxCell>
         <mxCell id="mt-and-rd" parent="1" style="image;aspect=fixed;html=1;points=[];align=center;fontSize=12;image=img/lib/azure2/compute/Function_Apps.svg;" value="" vertex="1">
           <mxGeometry height="60" width="68" x="600" y="430" as="geometry" />
@@ -81,6 +81,34 @@
             <mxPoint as="offset" />
             <mxPoint x="790" y="180" as="sourcePoint" />
             <mxPoint x="660" y="180" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="mt-ga4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=12;" value="Google Analytics 4&lt;br&gt;(external; Android and&lt;br&gt;iOS app usage)" vertex="1">
+          <mxGeometry height="60" width="140" x="70" y="310" as="geometry" />
+        </mxCell>
+        <mxCell id="mt-copies" parent="1" style="image;aspect=fixed;html=1;points=[];align=center;fontSize=12;image=img/lib/azure2/storage/Storage_Accounts.svg;" value="" vertex="1">
+          <mxGeometry height="52" width="65" x="401" y="284" as="geometry" />
+        </mxCell>
+        <mxCell id="mt-c-copies" parent="1" style="text;strokeColor=none;align=center;fillColor=none;html=1;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=12;" value="Database copies&lt;br&gt;(weekly; kept&lt;br&gt;for a year)" vertex="1">
+          <mxGeometry height="48" width="110" x="512" y="288" as="geometry" />
+        </mxCell>
+        <mxCell id="mt-e6" edge="1" parent="1" source="mt-ga4" style="edgeStyle=none;endArrow=classic;html=1;rounded=0;strokeWidth=2;dashed=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.8;entryDx=0;entryDy=0;" target="mt-shared-rd" value="">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="344" y="340" />
+              <mxPoint x="344" y="198" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="mt-l6" parent="1" style="text;strokeColor=none;align=center;fillColor=none;html=1;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=12;" value="reads (nightly)" vertex="1">
+          <mxGeometry height="20" width="100" x="227" y="316" as="geometry" />
+        </mxCell>
+        <mxCell id="mt-e7" edge="1" parent="1" source="mt-shared-rd" style="edgeStyle=none;endArrow=classic;html=1;rounded=0;strokeWidth=2;exitX=1;exitY=0.85;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" target="mt-copies" value="">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="503" y="201" />
+              <mxPoint x="503" y="310" />
+            </Array>
           </mxGeometry>
         </mxCell>
       </root>

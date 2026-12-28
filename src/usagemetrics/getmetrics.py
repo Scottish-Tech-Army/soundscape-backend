@@ -63,7 +63,7 @@ def main():
     rows = collect_rows(args.source, logs_client(credential), workspace_id,
                         source_rg, start, end, args.timeout)
 
-    # Per-metric totals — the figures to compare against the saved Log Analytics queries.
+    # Per-metric totals — the numbers to compare against the saved Log Analytics queries.
     totals = defaultdict(int)
     counts = defaultdict(int)
     for r in rows:

@@ -11,12 +11,14 @@
 # psql connects from this workstation, whose public IP is not in the server firewall
 # (the bicep's AllowAllAzureIPs rule only covers Azure-internal callers like the reader
 # functions). The script therefore opens a temporary firewall rule for this machine's
-# public IP and removes it on exit, so no standing hole is left for a workstation.
+# public IP and closes it on exit, so no standing hole is left for a workstation. The
+# closed rule stays in place, admitting nobody, because the server's deletion lock stops
+# rules being deleted.
 #
 # Creates (all idempotent):
-#   - table usage_metrics + its NULLS NOT DISTINCT unique index
+#   - the tables and indexes, defined in scripts/metricsschema.sql
 #   - the shared reader's Entra-mapped writer role (metrics-uami), keyed to its UAMI
-#     object id, with INSERT/UPDATE/SELECT on usage_metrics
+#     object id, with INSERT/UPDATE/SELECT on both tables
 #   - a read-only Superset login role (superset_ro) with SELECT, its password generated
 #     once into Key Vault (reused on re-run; --regenerate-superset-password forces a new
 #     one)
@@ -64,9 +66,6 @@ az account set --subscription ${SUBSCRIPTION}
 # are region-seeded in the bicep, so they cannot be reconstructed here).
 echo "Reading metricsdb deployment outputs"
 OUTPUTS=$(az deployment group show -g ${METRICS_RG} -n metricsdb --query properties.outputs -o json)
-PG_FQDN=$(echo "${OUTPUTS}" | jq -r '.pgServerFqdn.value')
-PG_SERVER=$(echo "${OUTPUTS}" | jq -r '.pgServerName.value')
-PG_DATABASE=$(echo "${OUTPUTS}" | jq -r '.pgDatabaseName.value')
 KV_NAME=$(echo "${OUTPUTS}" | jq -r '.keyVaultName.value')
 
 # The shared reader UAMI's object id — the principal pgaadauth maps the role to. The
@@ -75,34 +74,12 @@ KV_NAME=$(echo "${OUTPUTS}" | jq -r '.keyVaultName.value')
 UAMI_OID=$(az identity show -g ${METRICS_RG} -n ${METRICS_UAMI} --query principalId -o tsv)
 AAD_LABEL="aadauth,oid=${UAMI_OID},type=service"
 
-# Open a temporary firewall rule for this workstation's public IP (AllowAllAzureIPs
-# does not cover it), and remove it on exit so no standing hole is left behind.
-MY_IP=$(curl -fsS https://api.ipify.org)
-echo "Opening temporary firewall rule for operator IP ${MY_IP}"
-az postgres flexible-server firewall-rule create \
-    --resource-group ${METRICS_RG} \
-    --server-name ${PG_SERVER} \
-    --name operator-schema-apply \
-    --start-ip-address ${MY_IP} \
-    --end-ip-address ${MY_IP} \
-    --output none
-cleanup_operator_fw() {
-  echo "Removing temporary operator firewall rule"
-  az postgres flexible-server firewall-rule delete \
-      --resource-group ${METRICS_RG} \
-      --server-name ${PG_SERVER} \
-      --name operator-schema-apply \
-      --yes --output none || true
-}
-trap cleanup_operator_fw EXIT
-
-# Connect as the Entra admin = the signed-in operator (must be who ran the deploy).
-# The Postgres access token is used as the password; the username is the operator UPN.
-ADMIN_UPN=$(az ad signed-in-user show --query userPrincipalName -o tsv)
-echo "Connecting to ${PG_FQDN}/${PG_DATABASE} as Entra admin ${ADMIN_UPN}"
-PGPASSWORD=$(az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv)
-export PGPASSWORD
-PSQL=(psql "host=${PG_FQDN} port=5432 dbname=${PG_DATABASE} user=${ADMIN_UPN} sslmode=require" -v ON_ERROR_STOP=1)
+# Connect as the Entra admin = the signed-in operator (must be who ran the deploy). From
+# here on, the script closes the firewall rule when it exits, then prints SUCCESS if
+# nothing failed.
+. scripts/metricsutils.sh
+open_metrics_db
+PSQL=(psql "${PG_CONNECTION}" -v ON_ERROR_STOP=1)
 
 # Superset read-only password: generate once into Key Vault, reuse on re-run. The
 # native reader path never uses this (Entra tokens) — only Superset does.
@@ -128,17 +105,7 @@ echo "Applying schema and roles"
   -v superset_role="${SUPERSET_ROLE}" \
   -v superset_pw="${SUPERSET_PW}" \
   -v dbname="${PG_DATABASE}" <<'EOSQL'
--- Narrow/long metrics table + natural-key unique index. NULLS NOT DISTINCT makes two
--- NULL countries collide, so the Cloudflare (NULL-country) rows upsert to one row/hour.
-CREATE TABLE IF NOT EXISTS usage_metrics (
-    metric_ts    timestamptz  NOT NULL,  -- start of the hour, UTC
-    metric_name  varchar(64)  NOT NULL,  -- e.g. 'ios_requests', 'ios_sessions'
-    source_rg    varchar(64)  NOT NULL,  -- originating RG; sum/zoom across cutovers
-    country      varchar(128),           -- Front Door clientCountry_s verbatim; NULL where none
-    value        bigint       NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_usage_metrics
-    ON usage_metrics (metric_ts, metric_name, source_rg, country) NULLS NOT DISTINCT;
+\i scripts/metricsschema.sql
 
 -- Shared reader: Entra-mapped writer role. Rather than the pgaadauth_create_principal_with_oid
 -- wrapper (whose signature varies by server version), use the primitive it wraps:
@@ -152,7 +119,7 @@ SECURITY LABEL FOR "pgaadauth" ON ROLE :"uami_role" IS :'aad_label';
 
 GRANT CONNECT ON DATABASE :"dbname" TO :"uami_role";
 GRANT USAGE ON SCHEMA public TO :"uami_role";
-GRANT INSERT, UPDATE, SELECT ON usage_metrics TO :"uami_role";
+GRANT INSERT, UPDATE, SELECT ON usage_metrics, app_usage TO :"uami_role";
 
 -- Superset read-only login role: created with the current password if absent.
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'superset_role', :'superset_pw')
@@ -161,7 +128,7 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'superset_role')
 
 GRANT CONNECT ON DATABASE :"dbname" TO :"superset_role";
 GRANT USAGE ON SCHEMA public TO :"superset_role";
-GRANT SELECT ON usage_metrics TO :"superset_role";
+GRANT SELECT ON usage_metrics, app_usage TO :"superset_role";
 EOSQL
 
 # If we minted a new password, force the role's password to match Key Vault (the
@@ -207,5 +174,3 @@ if [ -n "${METRICS_SUPERSET_IP}" ]; then
 else
   echo "METRICS_SUPERSET_IP not set — skipping the Superset firewall rule"
 fi
-
-echo "SUCCESS"

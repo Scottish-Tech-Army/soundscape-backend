@@ -2,3 +2,5 @@ azure-functions
 azure-identity
 azure-monitor-query
 psycopg[binary]
+azure-storage-blob
+google-auth[requests]

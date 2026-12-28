@@ -7,8 +7,10 @@ set -euo pipefail
 # Run from the parent of the scripts directory.
 cd "$(dirname "$0")/.."
 
-# Configuration: RG names, region, subscription, shared workspace.
+# Configuration: RG names, region, subscription, shared workspace; and the diags RG,
+# whose action group receives the database copy alert.
 . config/shared-cfg.sh
+. config/diags-cfg.sh
 
 echo "Setting Azure subscription to ${SUBSCRIPTION}"
 az account set --subscription ${SUBSCRIPTION}
@@ -35,6 +37,8 @@ az deployment group create \
     --template-file templates/metricsdb.bicep \
     --parameters sharedRG=${SHAREDRG} \
                  sharedLAW=${SHAREDLAW} \
+                 diagsRG=${DIAGSRG} \
+                 ga4PropertyId=${GA4_PROPERTY_ID} \
                  pgAadAdminLogin="${METRICS_ADMIN_LOGIN}" \
                  pgAadAdminObjectId="${METRICS_ADMIN_OID}"
 

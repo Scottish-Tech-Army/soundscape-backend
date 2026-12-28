@@ -40,7 +40,7 @@ If you are redeploying an existing `iNN` rather than deploying a fresh one, also
 
 - Set up a config file. Production instances should be named `iNN` where `NN` is a two digit number that should be monotonically increasing, such as `i01`.
 
-    - The file should be in the [config](config) directory, and be named `ios-iNN.sh`
+    - The file should be in the [config](../config) directory, and be named `ios-iNN.sh`
 
     - Contents should be as below; see comments.
 

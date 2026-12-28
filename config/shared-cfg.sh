@@ -24,6 +24,9 @@ export METRICS_REGION=uksouth
 # DB). Leave blank to skip the rule for now.
 export METRICS_SUPERSET_IP=13.135.181.15
 
+# Google Analytics 4 property that the Android and iOS apps report to.
+export GA4_PROPERTY_ID=460531655
+
 # Certificate-expiry alert thresholds, in days.
 export CERT_ALERT_EARLY_DAYS=30
 export CERT_ALERT_IMMINENT_DAYS=10

@@ -177,7 +177,7 @@ resource triggerApp 'Microsoft.Web/sites@2024-11-01' = {
     functionAppConfig: {
       runtime: {
         name: 'python'
-        version: '3.12'
+        version: '3.14'
       }
       scaleAndConcurrency: {
         instanceMemoryMB: 2048
@@ -241,7 +241,7 @@ resource metricApp 'Microsoft.Web/sites@2024-11-01' = {
     functionAppConfig: {
       runtime: {
         name: 'python'
-        version: '3.12'
+        version: '3.14'
       }
       scaleAndConcurrency: {
         instanceMemoryMB: 2048
@@ -316,7 +316,7 @@ resource cfMetricsApp 'Microsoft.Web/sites@2024-11-01' = if (cfMetricsAppName !=
     functionAppConfig: {
       runtime: {
         name: 'python'
-        version: '3.12'
+        version: '3.14'
       }
       scaleAndConcurrency: {
         instanceMemoryMB: 2048
@@ -426,7 +426,7 @@ resource usageMetricsApp 'Microsoft.Web/sites@2024-11-01' = if (usageMetricsAppN
     functionAppConfig: {
       runtime: {
         name: 'python'
-        version: '3.12'
+        version: '3.14'
       }
       scaleAndConcurrency: {
         instanceMemoryMB: 2048
